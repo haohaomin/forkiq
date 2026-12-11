@@ -36,6 +36,8 @@ def bulk_update(db, ids, action):
                 reason = "仓库不存在"
             elif row["restore_backup_id"] is not None:
                 reason = "回滚处理中"
+            elif row["status"] == "guarded" and action in ("resume", "sync", "pause"):
+                reason = "保护暂停，需先重新检测"
             elif action in ("resume", "sync") and row["mode"] == "protected":
                 reason = "独立维护，禁止同步"
             elif action == "pause" and not row["enabled"] and row["status"] == "paused" and not row["sync_requested"]:
@@ -53,13 +55,14 @@ def bulk_update(db, ids, action):
                 continue
             fields = {"updated_at": now}
             if action == "pause":
-                fields.update(enabled=0, status="paused", sync_requested=0, deletion_approval=None)
+                fields.update(enabled=0, status="paused", pause_reason="manual", sync_requested=0, deletion_approval=None)
             elif action == "resume":
-                fields.update(enabled=1, status="pending", sync_requested=1, last_error=None, deletion_approval=None)
+                fields.update(enabled=1, status="pending", pause_reason=None, sync_requested=1, last_error=None, deletion_approval=None)
             elif action == "sync":
                 fields.update(sync_requested=1)
             elif action == "protect":
                 fields.update(mode="protected", enabled=0, status="paused", sync_requested=0,
+                              pause_reason="maintenance",
                               self_update_interval=None, deletion_review=None, deletion_approval=None,
                               last_error="独立维护仓库：禁止自动同步上游。")
             if action == "remove":

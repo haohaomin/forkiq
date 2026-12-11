@@ -485,3 +485,38 @@ label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
   .events td:last-child { grid-column: 1 / -1; font-size: 12px; }
   .events[data-columns="3"] td:last-child { grid-row: 3; }
 }
+
+/* Shared upstreams and purpose labels extend the existing quiet table style. */
+.repo-group-heading { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; color: var(--muted); font-size: 12px; }
+.repo-group-heading > span { min-width: 0; overflow-wrap: anywhere; }
+.repos .repo-group-row td { padding-block: 10px; background: var(--surface); }
+.repo-purpose { display: inline-block; margin-left: 6px; color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; }
+.next-check { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); white-space: normal; }
+.next-check time { white-space: nowrap; }
+.s-guarded { color: var(--amber); background: var(--warning-soft); }
+.kind-recovered { color: var(--green); background: var(--primary-soft); }
+.purpose-form { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+.content .purpose-form > button { margin: 0; }
+.purpose-note { margin-top: 12px; }
+.protection-status .field-help { margin-top: 12px; }
+.notification-history-meta { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; color: var(--muted); font-size: 11px; }
+.resolved-notifications .notification-item { padding-top: 20px; }
+.resolved-notifications .technical-details { margin-top: 8px; }
+.resolved-notifications h2 { margin-bottom: 6px; }
+.worker-status-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+.worker-status-heading h2 { margin: 0; }
+.worker-status-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 24px; margin: 0; }
+.worker-status-grid dt { color: var(--muted); font-size: 12px; }
+.worker-status-grid dd { margin: 4px 0 0; }
+.worker-status > .field-help { margin-top: 16px; }
+@media (max-width: 1100px) {
+  .repos tr.repo-group-row { display: block; padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--surface); }
+  .repos .repo-group-row td { display: block; padding: 0; }
+}
+@media (max-width: 760px) {
+  .worker-status-grid { grid-template-columns: 1fr; gap: 12px; }
+  .worker-status-grid > div { display: flex; justify-content: space-between; gap: 16px; }
+  .worker-status-grid dd { margin: 0; text-align: right; }
+  .purpose-form .mode-chip span, .purpose-form > button { min-height: 42px; }
+  .repo-purpose { font-size: 11px; }
+}

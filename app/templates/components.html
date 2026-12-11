@@ -3,7 +3,7 @@
 {%- endmacro %}
 
 {% macro status_label(value) -%}
-{% set labels = {'synced': '已同步', 'behind': '待同步', 'pending': '等待检查', 'diverged': '存在分叉', 'blocked': '同步阻塞', 'error': '检查失败', 'needs_attention': '需要处理', 'paused': '已暂停', 'missing': '仓库缺失'} -%}
+{% set labels = {'synced': '已同步', 'behind': '待同步', 'pending': '等待检查', 'diverged': '存在分叉', 'blocked': '同步阻塞', 'error': '检查失败', 'needs_attention': '需要处理', 'paused': '已暂停', 'guarded': '保护暂停', 'missing': '仓库缺失'} -%}
 {{ labels.get(value, value) }}
 {%- endmacro %}
 
@@ -16,7 +16,7 @@
 {%- endmacro %}
 
 {% macro event_kind(value) -%}
-{% set labels = {'synced': '同步完成', 'discover': '发现仓库', 'blocked': '同步阻塞', 'error': '错误', 'auth': '认证', 'check': '检查', 'merge': '合并', 'selfupdate': '自更新'} %}
+{% set labels = {'synced': '同步完成', 'discover': '发现仓库', 'blocked': '同步阻塞', 'error': '错误', 'auth': '认证', 'check': '检查', 'merge': '合并', 'selfupdate': '自更新', 'recovered': '已恢复'} %}
 <span class="badge kind-{{ value }}" title="{{ value }}">{{ labels.get(value, value) }}</span>
 {%- endmacro %}
 

@@ -1347,9 +1347,48 @@ class WebTests(unittest.TestCase):
         self.assertEqual(oct(pem.stat().st_mode)[-3:], "600")
 
     def test_healthz_is_public(self):
-        response = self.client.get("/healthz")
+        with mock.patch.object(self.main.worker, "health", return_value={
+                "healthy": True, "status": "waiting", "dependency": "network"}):
+            response = self.client.get("/healthz")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertEqual(response.json(), {"status": "ok", "worker": "waiting", "dependency": "network"})
+        with mock.patch.object(self.main.worker, "health", return_value={
+                "healthy": False, "status": "stopped", "dependency": "ok"}):
+            response = self.client.get("/healthz")
+        self.assertEqual(response.status_code, 503)
+
+    def test_guarded_repo_cannot_be_resumed_or_erased_by_bulk_pause(self):
+        token = self.setup_admin()
+        from app.db import insert_repository
+        rid = insert_repository(self.main.db, owner="me", name="guard", full_name="me/guard", upstream_full_name="up/demo")
+        self.main.db.run("UPDATE repositories SET status='guarded',enabled=0,pause_reason='guard' WHERE id=?", (rid,))
+        for action in ("resume", "sync", "pause", "selfupdate"):
+            response = self.client.post(f"/repos/{rid}/{action}", data={"csrf": self.csrf(token)})
+            self.assertEqual(response.status_code, 409)
+        for action in ("pause", "resume", "sync"):
+            self.client.post("/repos/bulk", data={"csrf": self.csrf(token), "action": action, "repo_ids": [str(rid)]})
+        self.assertEqual(self.main.db.one("SELECT status FROM repositories WHERE id=?", (rid,))[0], "guarded")
+        self.assertIn("me/guard", self.client.get("/repos?filter=attention").text)
+        self.assertNotIn("me/guard", self.client.get("/repos?filter=paused").text)
+
+    def test_purpose_is_csrf_protected_and_never_changes_sync_controls(self):
+        token = self.setup_admin()
+        from app.db import insert_repository
+        rid = insert_repository(self.main.db, owner="me", name="work", full_name="me/work", upstream_full_name="up/demo")
+        self.assertEqual(self.client.post(f"/repos/{rid}/purpose", data={"purpose": "develop"}).status_code, 403)
+        response = self.client.post(f"/repos/{rid}/purpose", data={"csrf": self.csrf(token), "purpose": "develop"})
+        self.assertEqual(response.status_code, 303)
+        row = self.main.db.one("SELECT * FROM repositories WHERE id=?", (rid,))
+        self.assertEqual((row["purpose"], row["mode"], row["enabled"]), ("develop", "safe", 1))
+        self.assertEqual(self.client.post(f"/repos/{rid}/purpose", data={"csrf": self.csrf(token), "purpose": "invalid"}).status_code, 400)
+
+    def test_recheck_requires_login_csrf_and_guarded_state(self):
+        self.assertEqual(self.client.post("/repos/123/recheck").status_code, 302)
+        token = self.setup_admin()
+        self.assertEqual(self.client.post("/repos/123/recheck").status_code, 403)
+        from app.db import insert_repository
+        rid = insert_repository(self.main.db, owner="me", name="work", full_name="me/work", upstream_full_name="up/demo")
+        self.assertEqual(self.client.post(f"/repos/{rid}/recheck", data={"csrf": self.csrf(token)}).status_code, 409)
 
     def test_notifications_show_actionable_events_and_can_be_marked_read(self):
         token = self.setup_admin()

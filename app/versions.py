@@ -69,7 +69,7 @@ def version_verdict(repo):
         return {"kind": "behind", "text": f"落后上游 {upstream_ahead} 个提交", "sha": upstream,
                 "title": f"本地与上游不是同一版本：上游 {upstream} 有 {upstream_ahead} "
                          "个本地还没有的提交，本地需要更新"}
-    if status in ("error", "needs_attention", "missing", "paused"):
+    if status in ("error", "needs_attention", "missing", "paused", "guarded"):
         # A failed or paused check is the reason the two sides cannot be called
         # the same version yet; the stored counts may be stale, so they are not
         # quoted as the reason.

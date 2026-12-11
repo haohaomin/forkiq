@@ -117,11 +117,23 @@ class GitHub:
             return self._token
         if not (self.app_id and self.pem_path and self.installation_id):
             raise AuthError("GitHub App 尚未配置")
-        status, payload, _ = self._request(
+        status, payload, headers = self._request(
             "POST", f"{API}/app/installations/{self.installation_id}/access_tokens",
             {"Authorization": f"Bearer {self.app_jwt()}", "Accept": "application/vnd.github+json"})
         if status != 201:
-            raise AuthError(f"获取安装令牌失败: {status} {str(payload)[:200]}")
+            detail = f"获取安装令牌失败: HTTP {status} {str(payload)[:200]}"
+            message = str(payload.get("message", "")) if isinstance(payload, dict) else ""
+            if (status == 429 or (status == 403 and
+                    ("rate limit" in message.lower() or
+                     any(key.lower() == "retry-after" for key in headers)))):
+                raise RateLimited(detail)
+            if status in (401, 403, 404, 422):
+                raise AuthError(detail)
+            # 5xx and unexpected responses say nothing about App permissions.
+            # Let the worker retry a service failure without setting auth_error.
+            raise RuntimeError(detail)
+        if not isinstance(payload, dict) or not isinstance(payload.get("token"), str) or not payload["token"]:
+            raise RuntimeError("获取安装令牌失败: GitHub 返回了无效的令牌响应")
         self._token = payload["token"]
         self._token_exp = time.time() + 3000
         return self._token

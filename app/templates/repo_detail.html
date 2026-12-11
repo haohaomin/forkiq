@@ -35,9 +35,12 @@
     </section>
     {% endif %}
     <section class="card repo-sync-bar" aria-labelledby="repo-sync-title">
-      <div><h2 id="repo-sync-title">上游同步{{ status(repo.status) }}</h2><p class="muted">{{ '已暂停，不再检查上游；GitHub Actions 不受影响。' if not repo.enabled or repo.status == 'paused' else '自动检查上游，有更新就尝试同步。' }}</p></div>
+      <div><h2 id="repo-sync-title">上游同步{{ status(repo.status) }}</h2><p class="muted">{% if repo.restore_backup_id %}回滚已排队，同步保持暂停。{% elif repo.status == 'guarded' %}自动保护已暂停同步，原来的同步方式保持不变。{% elif repo.mode == 'protected' %}独立维护：禁止同步上游，保留自己的改动。{% elif repo.pause_reason == 'manual' %}已手动暂停，不再自动检查上游；GitHub Actions 不受影响。{% elif not repo.enabled or repo.status == 'paused' %}已暂停，不再自动检查上游；GitHub Actions 不受影响。{% else %}自动检查上游，有更新就尝试同步。{% endif %}</p></div>
       <div class="actions">
-        {% if repo.mode == 'protected' %}
+        {% if repo.restore_backup_id %}<span class="tag tag-warn">回滚处理中</span>
+        {% elif repo.status == 'guarded' %}
+        <form method="post" action="/repos/{{ repo.id }}/recheck"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ icon('refresh-cw') }}重新检测</button></form>
+        {% elif repo.mode == 'protected' %}
         <span class="tag tag-warn">独立维护 · 禁止同步</span>
         {% elif repo.enabled and repo.status != 'paused' %}
         <form method="post" action="/repos/{{ repo.id }}/sync"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary">{{ icon('refresh-cw') }}立即同步</button></form>
@@ -47,6 +50,27 @@
         <form method="post" action="/repos/{{ repo.id }}/sync"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary" disabled>立即同步</button></form>
         {% endif %}
       </div>
+    </section>
+    {% if repo.status == 'guarded' %}
+    <section id="repo-error" class="card protection-status" aria-labelledby="protection-status-title">
+      <h2 id="protection-status-title">已保留当前代码</h2>
+      {% if repo.last_error %}<div>{{ error_message(repo.last_error) }}</div>{% endif %}
+      <p class="field-help">重新检测只读取提交关系，不会修改 GitHub 仓库。检测通过后仍保持暂停，由你决定何时恢复同步。</p>
+    </section>
+    {% endif %}
+    <section class="card" aria-labelledby="repo-purpose-title">
+      <h2 id="repo-purpose-title">仓库用途</h2>
+      <p class="field-help" id="repo-purpose-help">用来区分同一上游的多个仓库。用途是管理标签；实际同步行为由下方的同步方式决定。</p>
+      <form method="post" action="/repos/{{ repo.id }}/purpose" class="purpose-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <fieldset class="repo-mode-options" aria-describedby="repo-purpose-help"><legend class="sr-only">选择仓库用途</legend><div class="mode-chips">
+          {% for value, label in [('follow', '跟随上游'), ('develop', '自己维护')] %}
+          <label class="mode-chip"><input class="sr-only" type="radio" name="purpose" value="{{ value }}" {% if repo.purpose_effective == value %}checked{% endif %}><span>{{ label }}</span></label>
+          {% endfor %}
+        </div></fieldset>
+        <button class="secondary">保存用途</button>
+      </form>
+      {% if repo.purpose_effective == 'develop' and repo.mode != 'protected' %}<p class="field-help purpose-note">此仓库仍使用{{ '强制同步' if repo.mode == 'force' else '安全同步' }}。需要禁止上游同步时，请在高级操作中设为「独立维护」。</p>{% endif %}
     </section>
     <section class="card" aria-labelledby="backups-title">
       <h2 id="backups-title">服务器备份 · 最近 3 份</h2>
@@ -84,7 +108,8 @@
         <dt>fork 版本</dt><dd>{{ version_chip(repo.fork_sha, repo.fork_tag, repo.fork_commit_at, side='本地', tone=fork_tone) }}</dd>
         <dt>最近成功</dt><dd>{{ timestamp(repo.last_success_at) }}</dd>
         <dt>最近检查</dt><dd>{{ timestamp(repo.last_check_at) }}</dd>
-        {% if repo.last_error %}<dt>最近错误</dt><dd id="repo-error" class="err-hint">{{ error_message(repo.last_error) }}</dd>{% endif %}
+        <dt>{{ {'retry': '下次重试', 'service_retry': '连接重试', 'backup': '下次备份', 'restore': '回滚排队', 'requested': '同步排队'}.get(repo.reason, '下次检查') }}</dt><dd>{% if repo.next_check_at %}{{ timestamp(repo.next_check_at) }}{% elif repo.status == 'guarded' %}等待重新检测{% elif repo.mode == 'protected' %}独立维护，不安排同步{% else %}暂停期间不安排检查{% endif %}</dd>
+        {% if repo.last_error and repo.status != 'guarded' %}<dt>最近错误</dt><dd id="repo-error" class="err-hint">{{ error_message(repo.last_error) }}</dd>{% endif %}
         {% if repo.diverged_at %}<dt>分叉于</dt><dd>{{ timestamp(repo.diverged_at) }}（上游 {{ repo.diverged_upstream_sha[:12] if repo.diverged_upstream_sha }}）</dd>{% endif %}
       </dl>
       <details class="advanced-actions"><summary>高级操作</summary>
@@ -116,7 +141,7 @@
     </section>
     <section class="card" aria-labelledby="repo-interval-title">
       <h2 id="repo-interval-title">此仓库检查间隔</h2>
-      <p class="field-help">留空跟随系统默认值；独立维护仓库不会触发上游同步。保存后会唤醒检查 Worker。</p>
+      <p class="field-help">留空跟随系统默认值；独立维护仓库不会触发上游同步。保存后更新下次检查安排。</p>
       <form method="post" action="/repos/{{ repo.id }}/interval" class="sync-settings-form">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <label for="repo-interval-minutes">上游检查间隔

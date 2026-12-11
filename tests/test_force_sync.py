@@ -41,7 +41,7 @@ class ForceSyncTests(unittest.TestCase):
 
     def test_backup_failure_never_pushes(self):
         with mock.patch.object(force_sync, 'ensure_backup', return_value={'status': 'error'}):
-            self.assertEqual(self.align(), 'paused')
+            self.assertEqual(self.align(), 'guarded')
         self.assertFalse(any(c[0] == 'push' for c in self.commands))
         self.assertEqual(self.client.get_ref('me/demo', 'main'), self.current)
 
@@ -61,7 +61,7 @@ class ForceSyncTests(unittest.TestCase):
             self.git('-C', str(self.work), 'commit', '--allow-empty', '-qm', 'concurrent user commit')
             self.git('-C', str(self.work), 'push', 'origin', 'main')
         self.push_hook = concurrent_push
-        self.assertEqual(self.align(), 'paused')
+        self.assertEqual(self.align(), 'guarded')
         self.assertEqual(self.row()['enabled'], 0)
         self.assertIn('结果未确认', self.row()['last_error'])
 
@@ -73,7 +73,7 @@ class ForceSyncTests(unittest.TestCase):
                 raise TimeoutError()
             return result
         with mock.patch.object(force_sync, '_run_git', side_effect=timeout):
-            self.assertEqual(self.align(), 'paused')
+            self.assertEqual(self.align(), 'guarded')
         self.assertEqual(self.client.get_ref('me/demo', 'main'), self.target)
         self.assertEqual(self.row()['enabled'], 0)
 
@@ -109,7 +109,7 @@ class ForceSyncTests(unittest.TestCase):
             self.db.set_setting('deletion_max_files', '0')
             return authenticate(client)
         with mock.patch.object(force_sync, '_authenticated_git_env', side_effect=change_policy):
-            self.assertEqual(self.align(), 'paused')
+            self.assertEqual(self.align(), 'guarded')
         self.assertEqual(self.client.get_ref('me/demo', 'main'), self.current)
         self.assertFalse(any(c[0] == 'push' for c in self.commands))
 
@@ -121,7 +121,7 @@ class ForceSyncTests(unittest.TestCase):
             backups.delete_backup(self.db, record['id'], self.repo_id)
             return allowed
         with mock.patch.object(engine, '_deletion_guard', side_effect=delete_after_review):
-            self.assertEqual(self.align(), 'paused')
+            self.assertEqual(self.align(), 'guarded')
         self.assertEqual(self.client.get_ref('me/demo', 'main'), self.current)
         self.assertFalse(any(c[0] == 'push' for c in self.commands))
 

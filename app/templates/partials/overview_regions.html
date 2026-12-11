@@ -6,6 +6,19 @@
   <a class="stat warn" href="/repos?filter=attention"><span class="num">{{ blocked }}</span><span class="label">需关注</span></a>
   <a class="stat" href="/repos?filter=paused"><span class="num">{{ paused }}</span><span class="label">已暂停</span></a>
 </section>
+{% if worker_health %}
+{% set worker_labels = {'starting': '正在启动', 'waiting': '等待下次检查', 'running': '正在检查', 'lock_conflict': '启动失败', 'stopped': '已停止', 'stalled': '长时间无响应', 'internal_error': '运行异常'} %}
+{% set dependency_labels = {'unknown': '等待检查', 'ok': '连接正常', 'unconfigured': '尚未连接', 'auth_error': '认证异常', 'rate_limited': '暂时限流', 'unavailable': '暂时不可用'} %}
+<section class="card worker-status" id="worker-region" aria-labelledby="worker-title">
+  <div class="worker-status-heading"><h2 id="worker-title">后台同步</h2><span class="badge {{ 's-synced' if worker_health.healthy else 's-guarded' }}">{{ worker_labels.get(worker_health.status, '等待检查') }}</span></div>
+  <dl class="worker-status-grid">
+    <div><dt>最近运行</dt><dd>{{ timestamp(worker_health.last_tick_at) }}</dd></div>
+    <div><dt>下次运行</dt><dd>{% if worker_health.status == 'running' %}当前正在处理{% elif worker_health.status == 'waiting' and worker_health.next_tick_at %}{{ timestamp(worker_health.next_tick_at) }}{% else %}—{% endif %}</dd></div>
+    <div><dt>GitHub 服务</dt><dd>{{ dependency_labels.get(worker_health.dependency, '等待检查') }}</dd></div>
+  </dl>
+  {% if not worker_health.healthy and worker_health.status != 'starting' %}<p class="field-help">后台同步任务需要检查，网页可以访问并不代表同步任务正常。</p>{% elif worker_health.dependency in ('auth_error', 'rate_limited', 'unavailable') %}<p class="field-help">后台任务仍在运行，GitHub 连接异常将单独重试。<a href="/notifications">查看异常</a></p>{% endif %}
+</section>
+{% endif %}
 <section class="card" id="events-region">
   <h2>最近事件</h2>
   {% if events %}

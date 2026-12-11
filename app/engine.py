@@ -4,7 +4,7 @@ import re
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .db import DB, log_event, insert_repository, utcnow
@@ -100,7 +100,7 @@ def _set_sync_result(db, row, **fields):
     columns = ", ".join(f"{key}=?" for key in fields)
     return bool(db.run(
         f"UPDATE repositories SET {columns} WHERE id=? AND enabled=1 "
-        "AND status<>'paused' AND restore_backup_id IS NULL AND mode=? "
+        "AND status NOT IN ('paused','guarded') AND restore_backup_id IS NULL AND mode=? "
         "AND branch=? AND full_name=? AND upstream_full_name IS ?",
         (*fields.values(), row["id"], row["mode"], row["branch"],
          row["full_name"], row["upstream_full_name"])).rowcount)
@@ -225,11 +225,15 @@ def discover(db, client, *, manual=False):
         if full in known:
             row = known.pop(full)
             fields = {"node_id": repo["node_id"]}
-            if row["status"] == "missing":
-                fields.update(status="pending", last_error=None)
             if repo["archived"] != row["is_archived"]:
                 fields["is_archived"] = int(bool(repo["archived"]))
             _set_repo(db, row["id"], **fields)
+            # Discovery changes visibility, never a manual/protection pause.
+            # Conditional writes also preserve controls changed during discovery.
+            db.run("UPDATE repositories SET status='pending',last_error=NULL,updated_at=? "
+                   "WHERE id=? AND status='missing' AND enabled=1 "
+                   "AND COALESCE(pause_reason,'')<>'guard' AND restore_backup_id IS NULL",
+                   (utcnow(), row["id"]))
             continue
         repo_id = insert_repository(
             db, owner=repo["owner"]["login"], name=repo["name"], full_name=full,
@@ -245,8 +249,13 @@ def discover(db, client, *, manual=False):
             # indistinguishable here, so do not claim the repository was deleted.
             if row["status"] != "missing":
                 message = "GitHub App 无法访问此仓库（可能已删除、转移或移出授权范围），请检查仓库和安装授权"
-                _set_repo(db, row["id"], status="missing", last_error=message)
-                log_event(db, row["id"], "blocked", f"{full} {message}")
+                changed = db.run(
+                    "UPDATE repositories SET status='missing',last_error=?,updated_at=? "
+                    "WHERE id=? AND status NOT IN ('missing','paused','guarded') "
+                    "AND COALESCE(pause_reason,'')<>'guard' AND restore_backup_id IS NULL",
+                    (message, utcnow(), row["id"])).rowcount
+                if changed:
+                    log_event(db, row["id"], "blocked", f"{full} {message}")
             continue
         if not present.get("fork"):
             # The repository still exists but is no longer a fork: its upstream
@@ -806,7 +815,9 @@ def _update_fast_forward(client, row, upstream_sha, fork_sha):
 
 
 def _protect_repository(db, row, message, fork_sha=None, upstream_sha=None, counts=None):
-    fields = dict(enabled=0, mode="protected", status="paused", sync_requested=0,
+    maintenance = row["mode"] == "protected"
+    status = "paused" if maintenance else "guarded"
+    fields = dict(enabled=0, status=status, pause_reason="maintenance" if maintenance else "guard", sync_requested=0,
                   self_update_interval=None, deletion_approval=None,
                   last_check_at=utcnow(), last_error=message)
     if fork_sha:
@@ -820,7 +831,7 @@ def _protect_repository(db, row, message, fork_sha=None, upstream_sha=None, coun
         return _current_status(db, row)
     if row["mode"] != "protected" or row["last_error"] != message:
         log_event(db, row["id"], "blocked", f"{row['full_name']} {message}")
-    return "paused"
+    return status
 
 
 def _fast_forward_guard(db, client, row, fork_sha, upstream_sha):
@@ -1032,15 +1043,19 @@ def sync_one(db, client, row, node, forced=False):
         return "error"
 
 
-def _retry_due(row):
-    """Error repos retry at most every ERROR_RETRY_SECONDS to avoid hammering."""
-    if row["status"] != "error" or not row["last_check_at"]:
-        return True
+def _timestamp(value):
+    """Parse persisted UTC timestamps, including old values without an offset."""
     try:
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(row["last_check_at"])
-        return age.total_seconds() >= ERROR_RETRY_SECONDS
-    except ValueError:
-        return True
+        parsed = datetime.fromisoformat(value)
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+    except (TypeError, ValueError):
+        return None
+
+
+def _retry_due(row):
+    last = _timestamp(row["last_check_at"])
+    return (row["status"] != "error" or last is None or
+            (datetime.now(timezone.utc) - last).total_seconds() >= ERROR_RETRY_SECONDS)
 
 
 def _effective_check_interval(db, row):
@@ -1052,27 +1067,74 @@ def _effective_check_interval(db, row):
     return max(15, min(MAX_CHECK_INTERVAL_SECONDS, value))
 
 
+def repository_schedule(db, row, now=None):
+    """UI and scheduler share one due time; all intervals are in seconds.
+
+    Paused repositories only receive their initial backup, never automatic
+    synchronization. Error retries have their own clock, independent of the
+    normal check interval. Manual requests can bypass either clock.
+    """
+    now = now or datetime.now(timezone.utc)
+    last = _timestamp(row["last_check_at"])
+    if row["restore_backup_id"] is not None:
+        due, reason = now, "restore"
+    elif row["enabled"] and row["status"] != "paused" and row["sync_requested"]:
+        due, reason = now, "requested"
+    elif not row["enabled"] or row["status"] == "paused":
+        has_backup = db.one(
+            "SELECT 1 FROM repository_backups WHERE full_name=? AND status='ready' LIMIT 1",
+            (row["full_name"],))
+        if has_backup:
+            return {"next_check_at": None, "reason": "paused", "due": False}
+        # A failed baseline on a paused repository must not produce a tight
+        # loop. last_check_at here records the backup attempt, not a sync.
+        due, reason = (last + timedelta(seconds=ERROR_RETRY_SECONDS) if last else now), "backup"
+    elif row["status"] == "error":
+        due, reason = (last + timedelta(seconds=ERROR_RETRY_SECONDS) if last else now), "retry"
+    elif row["status"] == "pending":
+        due, reason = now, "pending"
+    else:
+        due = last + timedelta(seconds=_effective_check_interval(db, row)) if last else now
+        reason = "routine"
+    retry_at = _timestamp(db.get_setting("system_retry_at"))
+    if retry_at and retry_at > due:
+        due, reason = retry_at, "service_retry"
+    return {"next_check_at": due.isoformat(timespec="seconds"), "reason": reason, "due": due <= now}
+
+
 def _check_due(db, row):
-    if row["sync_requested"] or not row["last_check_at"]:
-        return True
-    try:
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(row["last_check_at"])
-        return age.total_seconds() >= _effective_check_interval(db, row)
-    except (TypeError, ValueError):
-        return True
+    return repository_schedule(db, row)["due"]
 
 
 def _routine_check_due(db, row):
-    """Whether a routine poll should run for a healthy, backed-up repo."""
-    if not row["enabled"] or row["status"] not in ("synced", "behind", "missing"):
-        return True
-    has_backup = bool(db.one(
-        "SELECT 1 FROM repository_backups WHERE full_name=? AND status='ready' LIMIT 1",
-        (row["full_name"],)))
-    return not has_backup or _check_due(db, row)
+    return row["restore_backup_id"] is None and _check_due(db, row)
 
 
-def run_cycle(db, client):
+def _next_worker_delay(db, now=None):
+    """Wake for the earliest due repository/discovery, without polling GitHub."""
+    now = now or datetime.now(timezone.utc)
+    retry_at = _timestamp(db.get_setting("system_retry_at"))
+    if retry_at and retry_at > now:
+        return min(MAX_CHECK_INTERVAL_SECONDS, (retry_at - now).total_seconds())
+    if db.get_setting("discover_requested") == "1":
+        return 0
+    due_times = []
+    for row in db.all("SELECT * FROM repositories"):
+        schedule = repository_schedule(db, row, now)
+        due = _timestamp(schedule["next_check_at"])
+        if due:
+            due_times.append(due)
+    if db.get_setting("auto_discover", "1") == "1":
+        last = _timestamp(db.get_setting("last_discover_at"))
+        due = last + timedelta(hours=1) if last else now
+        retry_at = _timestamp(db.get_setting("system_retry_at"))
+        due_times.append(max(due, retry_at) if retry_at else due)
+    if not due_times:
+        return _effective_check_interval(db, {"check_interval": None})
+    return min(MAX_CHECK_INTERVAL_SECONDS, max(0, (min(due_times) - now).total_seconds()))
+
+
+def run_cycle(db, client, progress=None, checked=None, stop_requested=None):
     """One full pass over managed repositories. Returns True when a sync happened."""
     rows = [row for row in db.all("SELECT * FROM repositories ORDER BY id")
             if row["restore_backup_id"] is None and _routine_check_due(db, row)]
@@ -1080,21 +1142,29 @@ def run_cycle(db, client):
         return False
     did_work = False
     for start in range(0, len(rows), BATCH):
+        if stop_requested and stop_requested():
+            break
+        if progress:
+            progress()
         chunk = [row["node_id"] for row in rows[start:start + BATCH] if row["node_id"]]
         nodes = {}
         if chunk:
             data = client.graphql(NODES_QUERY, {"ids": chunk})
+            if checked:
+                checked()
             for node in data.get("nodes") or []:
                 if node:
                     nodes[node["id"]] = node
         for row in rows[start:start + BATCH]:
+            if stop_requested and stop_requested():
+                return did_work
+            if progress:
+                progress()
             row = db.one("SELECT * FROM repositories WHERE id=?", (row["id"],))
             if not row or row["restore_backup_id"] is not None:
                 continue
-            # Pending and attention states need another pass immediately: a
-            # new protection result, approval, or recovered API response may
-            # change the decision.  Once a repository is healthy and has a
-            # verified baseline, its configured interval gates routine polls.
+            # Re-read controls and due time after the batch request: a pause,
+            # manual request, or interval change can arrive while it is in flight.
             if not _routine_check_due(db, row):
                 continue
             node = nodes.get(row["node_id"]) if row["node_id"] else None
@@ -1102,12 +1172,16 @@ def run_cycle(db, client):
             if initial_sha and not db.one(
                     "SELECT id FROM repository_backups WHERE full_name=? AND status='ready' LIMIT 1",
                     (row["full_name"],)):
+                if not row["enabled"] or row["status"] == "paused":
+                    _set_repo(db, row["id"], last_check_at=utcnow())
                 if not _backup_guard(db, client, row, initial_sha):
                     continue
                 row = db.one("SELECT * FROM repositories WHERE id=?", (row["id"],))
                 if not row or row["restore_backup_id"] is not None:
                     continue
             if not row["enabled"]:
+                if not initial_sha:
+                    _set_repo(db, row["id"], last_check_at=utcnow())
                 continue
             if row["status"] == "paused":
                 _set_repo(db, row["id"], last_check_at=utcnow())
@@ -1130,11 +1204,13 @@ def run_cycle(db, client):
     return did_work
 
 
-def run_restore_requests(db, client):
+def run_restore_requests(db, client, stop_requested=None):
     # The same worker performs syncs and restores, so a restore cannot race a
     # panel-originated ref update. External Git writers are guarded by a lease.
     from .restore import rollback_backup
     for row in db.all("SELECT * FROM repositories WHERE restore_backup_id IS NOT NULL ORDER BY id"):
+        if stop_requested and stop_requested():
+            break
         try:
             rollback_backup(db, client, row, row["restore_backup_id"], row["restore_expected_sha"])
         except Exception:
@@ -1145,7 +1221,44 @@ def run_restore_requests(db, client):
             _set_repo(db, row["id"], restore_backup_id=None, restore_expected_sha=None)
 
 
+def _system_failure_pending(db):
+    """Initialize the recovery marker once for pre-upgrade event histories.
+
+    This is called only after an actual successful GitHub check, not on each
+    idle heartbeat. Repository activity must not evict unresolved system faults.
+    """
+    active = db.get_setting("system_failure_active")
+    if active is not None:
+        return active == "1"
+    from .notifications import AUTH_RECOVERY, SYSTEM_RECOVERY, is_actionable
+    rows = db.all("SELECT repo_id,kind,message FROM "
+                  "(SELECT id,repo_id,kind,message FROM events "
+                  "WHERE repo_id IS NULL AND kind IN ('error','auth','recovered') "
+                  "ORDER BY id DESC LIMIT 5000) "
+                  "ORDER BY id")
+    failures = set()
+    for event in rows:
+        message = event["message"] or ""
+        if event["kind"] == "recovered" and message == SYSTEM_RECOVERY:
+            failures.clear()
+        elif event["kind"] == "auth" and message == AUTH_RECOVERY:
+            failures.discard("auth")
+        elif is_actionable(event):
+            if event["kind"] == "auth":
+                failures.add("auth")
+            elif message.startswith(("检查失败：", "GitHub 限流：")):
+                failures.add("network")
+    db.set_setting("system_failure_active", "1" if failures else "0")
+    return bool(failures)
+
+
 class Worker(threading.Thread):
+    # Idle heartbeats do not execute _tick or contact GitHub. During a cycle,
+    # progress is recorded between repositories; allow long bounded Git backup
+    # operations before treating missing progress as a stalled worker.
+    HEARTBEAT_SECONDS = 30
+    STALE_SECONDS = 2 * 3600
+
     def __init__(self, state_dir, pem_path):
         super().__init__(daemon=True, name="forkiq-worker")
         self.state_dir = Path(state_dir)
@@ -1153,67 +1266,161 @@ class Worker(threading.Thread):
         self.wake = threading.Event()
         self.stop_flag = threading.Event()
         self.lock_path = self.state_dir / "worker.lock"
+        self._health_lock = threading.Lock()
+        self._wake_lock = threading.Lock()
+        self._heartbeat_monotonic = None
+        self._health = {"status": "starting", "heartbeat_at": None,
+                        "last_tick_at": None, "last_tick_finished_at": None,
+                        "next_tick_at": None, "dependency": "unknown"}
+
+    def _record_health(self, **fields):
+        with self._health_lock:
+            self._heartbeat_monotonic = time.monotonic()
+            self._health.update(heartbeat_at=utcnow(), **fields)
+
+    def health(self):
+        """Process-local liveness, deliberately separate from GitHub failures."""
+        with self._health_lock:
+            result = dict(self._health)
+            heartbeat = self._heartbeat_monotonic
+        alive = self.is_alive()
+        stale_after = self.HEARTBEAT_SECONDS * 3 if result["status"] == "waiting" else self.STALE_SECONDS
+        stale = heartbeat is not None and time.monotonic() - heartbeat > stale_after
+        if self.stop_flag.is_set():
+            result["status"] = "stopped"
+        elif not alive and result["status"] not in ("starting", "lock_conflict", "stopped"):
+            result["status"] = "stopped"
+        elif stale:
+            result["status"] = "stalled"
+        result["healthy"] = alive and not stale and result["status"] not in (
+            "lock_conflict", "stopped", "internal_error")
+        return result
 
     def request_sync(self):
+        with self._wake_lock:
+            self.wake.set()
+
+    def stop(self):
+        """Wake promptly; finish an in-flight repository before exiting."""
+        self.stop_flag.set()
         self.wake.set()
 
-    def run(self):
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        lock = open(self.lock_path, "w")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            print("forkiq: another worker holds the lock; exiting", flush=True)
-            return
-        db = DB(self.state_dir / "forkiq.db")
-        db.set_setting("github_pem_path", str(self.pem_path))
+    def _wait(self, delay, status="waiting"):
+        deadline = time.monotonic() + delay
+        self._record_health(status=status,
+                            next_tick_at=(datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="seconds"))
         while not self.stop_flag.is_set():
-            interval = 30
-            try:
-                interval = _effective_check_interval(db, {"check_interval": None})
-                custom = db.one("SELECT MIN(check_interval) AS value FROM repositories "
-                                "WHERE enabled=1 AND check_interval IS NOT NULL")
-                if custom and custom["value"] is not None:
-                    interval = min(interval, max(15, min(MAX_CHECK_INTERVAL_SECONDS, int(custom["value"]))))
-            except (TypeError, ValueError):
-                pass
-            try:
-                self._tick(db)
-            except Exception:
-                traceback.print_exc()
-            self.wake.wait(timeout=interval)
-            self.wake.clear()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if self.wake.wait(timeout=min(self.HEARTBEAT_SECONDS, remaining)):
+                return
+            self._record_health()
 
-    def _tick(self, db):
+    def run(self):
+        db = None
+        lock = None
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            lock = open(self.lock_path, "w")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self._record_health(status="lock_conflict")
+                print("forkiq: another worker holds the lock; exiting", flush=True)
+                return
+            db = DB(self.state_dir / "forkiq.db")
+            db.set_setting("github_pem_path", str(self.pem_path))
+            while not self.stop_flag.is_set():
+                # Clear BEFORE the tick so a request received during work
+                # remains set and wakes the next iteration instead of being lost.
+                with self._wake_lock:
+                    manual = self.wake.is_set()
+                    self.wake.clear()
+                self._record_health(status="running", last_tick_at=utcnow(), next_tick_at=None)
+                try:
+                    self._tick(db, manual=manual)
+                    delay = (_effective_check_interval(db, {"check_interval": None})
+                             if self.health()["dependency"] == "unconfigured"
+                             else max(1, _next_worker_delay(db)))
+                    self._record_health(last_tick_finished_at=utcnow())
+                except Exception:
+                    traceback.print_exc()
+                    self._record_health(status="internal_error", last_tick_finished_at=utcnow())
+                    # Keep local exceptions visible to health checks while
+                    # bounding retries; an unavailable DB must never spin.
+                    self._wait(ERROR_RETRY_SECONDS, status="internal_error")
+                    continue
+                self._wait(delay)
+        except Exception:
+            self._record_health(status="internal_error")
+            traceback.print_exc()
+        finally:
+            if db is not None:
+                db.close()
+            if lock is not None:
+                lock.close()
+            with self._health_lock:
+                if self._health["status"] not in ("lock_conflict", "internal_error"):
+                    self._health["status"] = "stopped"
+
+    def _dependency_failed(self, db, kind):
+        retry_at = (datetime.now(timezone.utc) + timedelta(seconds=ERROR_RETRY_SECONDS)).isoformat(timespec="seconds")
+        db.set_setting("system_retry_at", retry_at)
+        db.set_setting("system_failure_active", "1")
+        self._record_health(dependency=kind)
+
+    def _tick(self, db, manual=False):
+        retry_at = _timestamp(db.get_setting("system_retry_at"))
+        if retry_at and retry_at > datetime.now(timezone.utc) and not manual:
+            return
+        if manual or retry_at:
+            db.set_setting("system_retry_at", "")
         client = client_from_settings(db)
         if client is None:
+            self._record_health(dependency="unconfigured")
             return
-        run_restore_requests(db, client)
+        run_restore_requests(db, client, stop_requested=self.stop_flag.is_set)
+        if self.stop_flag.is_set():
+            return
         discover_requested = db.get_setting("discover_requested") == "1"
-        last_discover = db.get_setting("last_discover_at")
-        due = True
-        if last_discover and not discover_requested:
-            try:
-                age = datetime.now(timezone.utc) - datetime.fromisoformat(last_discover)
-                due = age.total_seconds() >= 3600
-            except ValueError:
-                due = True
+        last_discover = _timestamp(db.get_setting("last_discover_at"))
+        due = last_discover is None or (datetime.now(timezone.utc) - last_discover).total_seconds() >= 3600
+        observed = False
+        def checked():
+            nonlocal observed
+            observed = True
         try:
             if discover_requested or (db.get_setting("auto_discover", "1") == "1" and due):
                 discover(db, client)
+                checked()
             if discover_requested:
                 db.set_setting("discover_requested", "0")
-            run_cycle(db, client)
-            if db.get_setting("auth_error"):
-                db.set_setting("auth_error", "")
-                log_event(db, None, "auth", "GitHub 连接已恢复")
+            run_cycle(db, client, progress=self._record_health, checked=checked,
+                      stop_requested=self.stop_flag.is_set)
+            if self.stop_flag.is_set():
+                return
+            # An empty cycle (all repos paused/not due) is not evidence that
+            # authentication or the GitHub service recovered.
+            if observed:
+                self._record_health(dependency="ok")
+                if db.get_setting("auth_error"):
+                    db.set_setting("auth_error", "")
+                    log_event(db, None, "auth", "GitHub 连接已恢复")
+                if _system_failure_pending(db):
+                    from .notifications import SYSTEM_RECOVERY
+                    log_event(db, None, "recovered", SYSTEM_RECOVERY)
+                    db.set_setting("system_failure_active", "0")
         except AuthError as error:
+            self._dependency_failed(db, "auth_error")
             if not _throttled(db, "auth"):
                 db.set_setting("auth_error", str(error)[:300])
                 log_event(db, None, "auth", f"GitHub 认证失败：{error}")
         except RateLimited as error:
+            self._dependency_failed(db, "rate_limited")
             if not _throttled(db, "rate"):
                 log_event(db, None, "error", f"GitHub 限流：{error}")
         except Exception as error:
+            self._dependency_failed(db, "unavailable")
             if not _throttled(db, "network"):
                 log_event(db, None, "error", f"检查失败：{error}")

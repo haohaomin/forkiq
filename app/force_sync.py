@@ -72,7 +72,7 @@ def align_upstream(db, client, row, fork_sha, target_sha, *, deletion_guard):
     except Exception:
         message = ('强制同步结果未确认：分支可能已变化、推送被拒或网络超时，请核对后恢复。'
                    if stage == 'push' else '强制同步准备失败：请检查备份、上游提交、分支状态和访问权限后恢复。')
-        db.run("UPDATE repositories SET enabled=0,status='paused',sync_requested=0,last_error=?,updated_at=? "
+        db.run("UPDATE repositories SET enabled=0,status='guarded',pause_reason='guard',sync_requested=0,last_error=?,updated_at=? "
                "WHERE id=? AND mode='force'", (message, utcnow(), row['id']))
         log_event(db, row['id'], 'blocked', f"{row['full_name']} {message}")
-        return 'paused'
+        return 'guarded'

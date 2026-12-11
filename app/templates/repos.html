@@ -8,7 +8,7 @@
 {% block page_title %}仓库管理{% endblock %}
 {% block header_actions %}{% endblock %}
 {% block content %}
-    <div class="page-intro"><p class="muted">先筛选，再批量管理。独立维护的仓库不会被批量恢复或同步。</p></div>
+    <div class="page-intro"><p class="muted">同一上游的仓库放在一起，按用途分别管理。独立维护和保护暂停的仓库不会被批量恢复或同步。</p></div>
     {% if notice %}<div class="notice" role="status">{{ notice }}</div>{% endif %}
     <form method="get" action="/repos" class="repo-search" role="search" aria-label="筛选仓库">
       <input type="hidden" name="filter" value="{{ filter }}">
@@ -21,7 +21,7 @@
       <button class="secondary">筛选</button>{% if q or mode or filter %}<a class="clear-filters" href="/repos">清除筛选</a>{% endif %}
     </form>
     <div class="filters">
-        {% for value, label in [('', '全部'), ('synced', '已同步'), ('waiting', '待同步'), ('attention', '需关注'), ('diverged', '分叉'), ('blocked', '阻塞'), ('paused', '已暂停')] %}
+        {% for value, label in [('', '全部'), ('synced', '已同步'), ('waiting', '待同步'), ('attention', '需关注'), ('diverged', '分叉'), ('blocked', '阻塞'), ('guarded', '保护暂停'), ('paused', '已暂停')] %}
         <a class="chip-link {% if filter == value %}active{% endif %}" href="/repos{% if value or q or mode %}?filter={{ value }}{% if q %}&amp;q={{ q|urlencode }}{% endif %}{% if mode %}&amp;mode={{ mode }}{% endif %}{% endif %}" {% if filter == value %}aria-current="true"{% endif %}>{{ label }}</a>
         {% endfor %}
       </div>
@@ -67,7 +67,7 @@
       <p id="bulk-dialog-summary" class="bulk-summary"></p>
       <p id="bulk-dialog-help" class="muted"></p>
       <ul id="bulk-dialog-repos" class="bulk-preview-list"></ul>
-      <p class="field-help">提交时会再次检查仓库状态；独立维护和回滚中的仓库不会被误恢复。</p>
+      <p class="field-help">提交时会再次检查仓库状态；独立维护、保护暂停和回滚中的仓库不会被误恢复。</p>
       <div class="actions bulk-dialog-actions"><button type="button" class="secondary" data-bulk-cancel autofocus>取消</button><button type="button" class="primary" data-bulk-confirm>确认操作</button></div>
     </dialog>
     <dialog id="error-dialog" aria-labelledby="error-dialog-title" aria-describedby="error-dialog-repo error-dialog-summary error-dialog-action">

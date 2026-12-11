@@ -47,3 +47,17 @@ class ErrorGuidanceTests(unittest.TestCase):
         for message in (None, "", "上游与本地分支不一致，请确认后恢复", "unknown failure", "release v1502",
                         "有 500 个独有提交，不会覆盖", "上游没有与 fork 同名的分支 502"):
             self.assertIsNone(error_guidance(message))
+
+    def test_token_gateway_failures_do_not_recommend_reauthentication(self):
+        for message in ("获取安装令牌失败: 503 unavailable",
+                        "GitHub 认证失败：获取安装令牌失败: 502 bad gateway",
+                        "获取安装令牌失败: HTTP 504 timed out"):
+            with self.subTest(message=message):
+                result = error_guidance(message)
+                self.assertIn("服务暂时异常", result["summary"])
+                self.assertIn("无需修改", result["action"])
+
+    def test_token_auth_rate_and_invalid_response_are_distinct(self):
+        self.assertIn("身份验证失败", error_guidance("获取安装令牌失败: HTTP 401 invalid JWT")["summary"])
+        self.assertIn("额度受限", error_guidance("获取安装令牌失败: HTTP 429 Too many requests")["summary"])
+        self.assertIn("不能仅凭", error_guidance("获取安装令牌失败: GitHub 返回了无效的令牌响应")["action"])

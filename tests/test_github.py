@@ -341,3 +341,47 @@ class MergeCommitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InstallationTokenTests(unittest.TestCase):
+    def test_token_service_auth_and_rate_errors_are_classified(self):
+        cases = [
+            (503, {"message": "unavailable"}, {}, RuntimeError),
+            (502, {"message": "bad gateway"}, {}, RuntimeError),
+            (500, None, {}, RuntimeError),
+            (401, {"message": "Bad credentials"}, {}, AuthError),
+            (404, {"message": "Not found"}, {}, AuthError),
+            (403, {"message": "Forbidden"}, {}, AuthError),
+            (403, {"message": "API rate limit exceeded"}, {}, RateLimited),
+            (403, {"message": "Slow down"}, {"Retry-After": "60"}, RateLimited),
+            (429, {"message": "Too many requests"}, {}, RateLimited),
+        ]
+        for status, payload, headers, expected in cases:
+            client = GitHub(app_id=1, pem_path="unused", installation_id=2)
+            with self.subTest(status=status, payload=payload), \
+                 mock.patch.object(client, "app_jwt", return_value="jwt"), \
+                 mock.patch.object(client, "_request", return_value=(status, payload, headers)), \
+                 self.assertRaises(expected) as caught:
+                client.installation_token()
+            self.assertIs(type(caught.exception), expected)
+            self.assertIn(f"HTTP {status}", str(caught.exception))
+            self.assertIsNone(client._token)
+
+    def test_malformed_success_is_not_an_auth_failure_or_cached(self):
+        for payload in (None, {}, {"token": None}, {"token": ""}, {"token": 42}):
+            client = GitHub(app_id=1, pem_path="unused", installation_id=2)
+            with self.subTest(payload=payload), \
+                 mock.patch.object(client, "app_jwt", return_value="jwt"), \
+                 mock.patch.object(client, "_request", return_value=(201, payload, {})), \
+                 self.assertRaises(RuntimeError) as caught:
+                client.installation_token()
+            self.assertIs(type(caught.exception), RuntimeError)
+            self.assertIsNone(client._token)
+
+    def test_valid_token_is_cached(self):
+        client = GitHub(app_id=1, pem_path="unused", installation_id=2)
+        with mock.patch.object(client, "app_jwt", return_value="jwt"), \
+             mock.patch.object(client, "_request", return_value=(201, {"token": "test-token"}, {})) as request:
+            self.assertEqual(client.installation_token(), "test-token")
+            self.assertEqual(client.installation_token(), "test-token")
+        request.assert_called_once()

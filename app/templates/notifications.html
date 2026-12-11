@@ -7,18 +7,40 @@
 {% block header_actions %}
   {% if notifications %}<form method="post" action="/notifications/read"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">全部标为已读</button></form>{% endif %}
 {% endblock %}
+{% macro incident(item, resolved=false) %}
+  <article class="notification-item{% if not resolved and item.id > notifications_seen %} unread{% endif %}">
+    <div class="notification-meta">
+      <span>{{ event_kind(item.kind) }}</span>
+      {% if resolved %}<span class="badge s-synced">已恢复</span>{% endif %}
+      {{ timestamp(item.last_at or item.at) }}
+      {% if item.full_name %}<a href="/repos/{{ item.repo_id }}">{{ item.full_name }}</a>{% else %}<span>系统</span>{% endif %}
+      {% if item.count > 1 %}<span>累计 {{ item.count }} 次</span>{% endif %}
+      {% if not resolved and item.id > notifications_seen %}<span class="notification-unread">未读</span>{% endif %}
+    </div>
+    {% if resolved %}
+      {% set guidance = item.message | error_guidance %}
+      <p class="notification-message">{{ guidance.summary if guidance else item.message }}</p>
+      <details class="technical-details"><summary>查看历史详情</summary><pre>{{ item.message }}</pre></details>
+    {% else %}
+      <div class="notification-message">{{ error_message(item.message) }}</div>
+    {% endif %}
+    {% if resolved or item.count > 1 %}<p class="notification-history-meta">{% if item.count > 1 %}首次发生 {{ timestamp(item.first_at) }}{% endif %}{% if resolved %}<span>恢复于 {{ timestamp(item.resolved_at) }}</span>{% endif %}</p>{% endif %}
+  </article>
+{% endmacro %}
 {% block content %}
-  <div class="page-intro"><h2>需要处理的同步事件</h2><p class="muted">只显示同步阻塞、错误和认证异常；手动暂停等普通操作不会重复提醒。</p></div>
+  <div class="page-intro"><h2>当前需要关注 <span class="muted">{{ notifications | length }}</span></h2><p class="muted">同一故障合并显示，确认恢复后自动移入历史。标为已读不会解除同步保护。</p></div>
   {% if notifications %}
-  <section class="card notification-list" aria-label="异常通知">
-    {% for item in notifications %}
-    <article class="notification-item{% if item.id > notifications_seen %} unread{% endif %}">
-      <div class="notification-meta"><span>{{ event_kind(item.kind) }}</span>{{ timestamp(item.at) }}{% if item.full_name %}<a href="/repos/{{ item.repo_id }}">{{ item.full_name }}</a>{% else %}<span>系统</span>{% endif %}{% if item.id > notifications_seen %}<span class="notification-unread">未读</span>{% endif %}</div>
-      <div class="notification-message">{{ error_message(item.message) if item.kind in ('error', 'blocked', 'auth') else item.message }}</div>
-    </article>
-    {% endfor %}
+  <section class="card notification-list" aria-label="待处理异常">
+    {% for item in notifications %}{{ incident(item) }}{% endfor %}
   </section>
   {% else %}
   <section class="card empty-state"><h2>目前没有待处理通知</h2><p class="muted">同步被阻塞、备份失败或 GitHub 认证异常时会显示在这里。</p></section>
+  {% endif %}
+  {% if resolved_notifications %}
+  <section class="card resolved-notifications" aria-labelledby="resolved-title">
+    <h2 id="resolved-title">已恢复 <span class="muted">{{ resolved_notifications | length }}</span></h2>
+    <p class="field-help">保留故障和恢复时间，方便回看；已恢复事件不计入未读提醒。</p>
+    {% for item in resolved_notifications %}{{ incident(item, resolved=true) }}{% endfor %}
+  </section>
   {% endif %}
 {% endblock %}

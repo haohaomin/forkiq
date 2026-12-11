@@ -27,6 +27,7 @@ from .notifications import list_notifications, mark_all_read, seen_id, unread_co
 from .protection import deletion_policy, load_review, parse_limits, review_token
 from .versions import annotate, fork_tone, short_time, version_verdict
 from .repo_actions import bulk_update
+from .repository_view import present_repositories, group_repositories, recheck_protection
 
 STATE_DIR = Path(os.environ.get("FORKIQ_STATE_DIR", "/var/lib/forkiq"))
 PEM_PATH = os.environ.get("FORKIQ_PEM_PATH", "/var/lib/forkiq/app.pem")
@@ -44,7 +45,7 @@ templates.env.filters["error_guidance"] = error_guidance
 STATUS_GROUPS = {
     "synced": ("synced",),
     "waiting": ("behind", "pending"),
-    "attention": ("blocked", "diverged", "needs_attention", "error", "missing"),
+    "attention": ("blocked", "diverged", "needs_attention", "error", "missing", "guarded"),
     "paused": ("paused",),
 }
 
@@ -184,10 +185,23 @@ def startup():
     worker.start()
 
 
+@app.on_event("shutdown")
+def shutdown():
+    worker.stop()
+    if worker.is_alive():
+        worker.join(timeout=5)
+    db.close()
+
+
 # -- public routes ---------------------------------------------------------
 @app.get("/healthz")
 def healthz():
-    return {"status": "ok"}
+    health = worker.health()
+    # Public probe exposes state only; no repo names, private configuration or
+    # upstream error payloads. External API failures do not kill local health.
+    return JSONResponse({"status": "ok" if health["healthy"] else "unhealthy",
+                         "worker": health["status"], "dependency": health["dependency"]},
+                        status_code=200 if health["healthy"] else 503)
 
 
 @app.get("/setup", response_class=HTMLResponse)
@@ -261,6 +275,7 @@ def notifications_page(request: Request):
         return guard
     return render(request, "notifications.html",
                   notifications=list_notifications(db),
+                  resolved_notifications=list_notifications(db, state="resolved"),
                   notifications_seen=seen_id(db))
 
 
@@ -417,6 +432,7 @@ def _overview_context(revision=None):
             "paused": counts["paused"], "events": events,
             "auth_error": db.get_setting("auth_error", ""),
             "app_connected": bool(db.get_setting("github_installation_id")),
+            "worker_health": worker.health(),
             "revision": revision}
 
 
@@ -425,7 +441,7 @@ def _overview_revision():
                      "(SELECT COUNT(*) FROM events), "
                      "(SELECT value FROM settings WHERE key='auth_error'), "
                      "(SELECT value FROM settings WHERE key='github_installation_id')",
-                     (_repos_revision(""),))
+                     (_repos_revision("") + repr(worker.health()),))
 
 
 @app.get("/repos", response_class=HTMLResponse)
@@ -462,7 +478,8 @@ def _repo_rows(filter, q="", mode=""):
 def _repo_list_context(filter, q="", mode=""):
     q, mode = q.strip()[:200], mode if mode in ("safe", "protected", "force") else ""
     revision = _repos_revision(filter, q, mode)
-    return {"repos": annotate(_repo_rows(filter, q, mode)), "filter": filter, "q": q, "mode": mode, "revision": revision,
+    repos = present_repositories(db, _repo_rows(filter, q, mode))
+    return {"repos": repos, "repo_groups": group_repositories(repos), "filter": filter, "q": q, "mode": mode, "revision": revision,
             "auto_discover": db.get_setting("auto_discover", "1") == "1"}
 
 
@@ -473,7 +490,9 @@ def _repos_revision(filter, q="", mode=""):
     return _revision(
         "SELECT id, full_name, upstream_full_name, status, enabled, last_error, last_check_at, "
         "fork_sha, upstream_sha, fork_tag, upstream_tag, fork_commit_at, upstream_commit_at, "
-        "upstream_gone, last_merged_upstream_sha, upstream_ahead, fork_ahead, mode, restore_backup_id, sync_requested "
+        "upstream_gone, last_merged_upstream_sha, upstream_ahead, fork_ahead, mode, restore_backup_id, sync_requested, "
+        "purpose, pause_reason, check_interval, (SELECT value FROM settings WHERE key='check_interval'), "
+        "(SELECT value FROM settings WHERE key='system_retry_at') "
         "FROM repositories" + where + " ORDER BY id", params)
 
 
@@ -504,8 +523,7 @@ def partial_repos(request: Request, filter: str = "", q: str = "", mode: str = "
     q, mode = q.strip()[:200], mode if mode in ("safe", "protected", "force") else ""
     revision = _repos_revision(filter, q, mode)
     return _fragment(request, "partials/repo_table.html",
-                     lambda: {"repos": annotate(_repo_rows(filter, q, mode)), "filter": filter, "q": q, "mode": mode,
-                              "revision": revision,
+                     lambda: {**_repo_list_context(filter, q, mode), "revision": revision,
                               "csrf": csrf_for(request.cookies["forkiq_session"])}, revision)
 
 
@@ -578,7 +596,7 @@ def repo_detail(request: Request, repo_id: int):
                            "fork_sha": repo["fork_sha"], "target_sha": repo["upstream_sha"],
                            "upstream": repo["upstream_full_name"], "mode": repo["mode"],
                            "branch": repo["branch"]})
-    return render(request, "repo_detail.html", repo=repo, events=events,
+    return render(request, "repo_detail.html", repo=present_repositories(db, [repo])[0], events=events,
                   verdict=verdict, fork_tone=fork_tone(verdict), protection=policy,
                   deletion_review=review, can_confirm_deletion=can_confirm,
                   deletion_token=review_token(review) if can_confirm else "",
@@ -586,6 +604,42 @@ def repo_detail(request: Request, repo_id: int):
                   repo_interval_minutes=("" if repo["check_interval"] is None else
                                          format(Decimal(str(repo["check_interval"])) / 60, "f")),
                   notice=request.query_params.get("notice", ""))
+
+
+@app.post("/repos/{repo_id}/purpose")
+def repo_purpose(request: Request, repo_id: int, csrf: str = Form(""), purpose: str = Form("")):
+    guard = require_login(request) or check_csrf(request, csrf)
+    if guard:
+        return guard
+    if purpose not in ("follow", "develop"):
+        return JSONResponse({"error": "请选择仓库用途"}, status_code=400)
+    changed = db.run("UPDATE repositories SET purpose=?, updated_at=? WHERE id=?",
+                     (purpose, utcnow(), repo_id)).rowcount
+    if not changed:
+        return JSONResponse({"error": "仓库不存在"}, status_code=404)
+    return RedirectResponse(f"/repos/{repo_id}?notice=用途标签已保存，同步规则保持不变", status_code=303)
+
+
+@app.post("/repos/{repo_id}/recheck")
+def repo_recheck(request: Request, repo_id: int, csrf: str = Form("")):
+    guard = require_login(request) or check_csrf(request, csrf)
+    if guard:
+        return guard
+    repo = db.one("SELECT * FROM repositories WHERE id=?", (repo_id,))
+    if not repo:
+        return JSONResponse({"error": "仓库不存在"}, status_code=404)
+    if repo["status"] != "guarded" or repo["restore_backup_id"] is not None:
+        return JSONResponse({"error": "仓库当前不支持重新检测，请刷新页面"}, status_code=409)
+    client = client_from_settings(db)
+    if client is None:
+        return JSONResponse({"error": "请先连接 GitHub"}, status_code=409)
+    try:
+        notice = recheck_protection(db, client, repo)
+    except ValueError as error:
+        notice = str(error)
+    except Exception:
+        notice = "重新检测请求未完成，请稍后再试；仍保持保护暂停。"
+    return RedirectResponse(f"/repos/{repo_id}?" + urlencode({"notice": notice}), status_code=303)
 
 
 @app.post("/repos/{repo_id}/interval")
@@ -743,6 +797,8 @@ def _repo_action(request, repo_id, csrf, action, return_filter=None, return_q=""
         return JSONResponse({"error": "回滚正在处理，请等待完成后再操作"}, status_code=409)
     if repo["mode"] == "protected" and action in ("resume", "sync", "selfupdate"):
         return JSONResponse({"error": "独立维护仓库已禁止上游同步。需先切换为安全同步；检测到独有提交仍会停止。"}, status_code=409)
+    if repo["status"] == "guarded" and action in ("resume", "sync", "pause", "selfupdate"):
+        return JSONResponse({"error": "仓库处于保护暂停，请先重新检测。"}, status_code=409)
     conflict = JSONResponse({"error": "仓库状态已变化，请刷新后重新操作"}, status_code=409)
 
     def change(sql, params=()):
@@ -757,12 +813,12 @@ def _repo_action(request, repo_id, csrf, action, return_filter=None, return_q=""
                        repo["upstream_full_name"], repo["self_update_interval"])).rowcount
 
     if action == "pause":
-        if not change("UPDATE repositories SET status='paused', enabled=0, sync_requested=0, deletion_approval=NULL, updated_at=?",
+        if not change("UPDATE repositories SET status='paused', pause_reason='manual', enabled=0, sync_requested=0, deletion_approval=NULL, updated_at=?",
                       (utcnow(),)):
             return conflict
         log_event(db, repo_id, "blocked", f"{repo['full_name']} 已暂停")
     elif action == "resume":
-        if not change("UPDATE repositories SET status='pending', enabled=1, sync_requested=1, last_error=NULL, deletion_approval=NULL, updated_at=?",
+        if not change("UPDATE repositories SET status='pending', pause_reason=NULL, enabled=1, sync_requested=1, last_error=NULL, deletion_approval=NULL, updated_at=?",
                       (utcnow(),)):
             return conflict
         log_event(db, repo_id, "check", f"{repo['full_name']} 已恢复")
@@ -778,10 +834,10 @@ def _repo_action(request, repo_id, csrf, action, return_filter=None, return_q=""
             return JSONResponse({"error": "请先打开强制同步确认页"}, status_code=400)
         mode = mode_choice
         enabled = int(mode != "protected")
-        if not change("UPDATE repositories SET mode=?, enabled=?, status=?, last_error=NULL, "
+        if not change("UPDATE repositories SET mode=?, enabled=?, status=?, pause_reason=?, last_error=NULL, "
                       "diverged_at=NULL, diverged_upstream_sha=NULL, sync_requested=?, self_update_interval=NULL, "
                       "deletion_review=NULL, deletion_approval=NULL, updated_at=?",
-                      (mode, enabled, "pending" if enabled else "paused", enabled, utcnow())):
+                      (mode, enabled, "pending" if enabled else "paused", None if enabled else "maintenance", enabled, utcnow())):
             return conflict
         label = {"force": "强制同步（备份后始终对齐上游，覆盖独有提交）", "protected": "独立维护（禁止同步上游）", "safe": "安全同步（仅快进，有独有提交立即停止）"}[mode]
         log_event(db, repo_id, "check", f"{repo['full_name']} 同步方式切换为{label}")
@@ -864,7 +920,10 @@ def repo_protection(request: Request, repo_id: int, csrf: str = Form(""),
         return JSONResponse({"error": str(error)}, status_code=400)
     enabled = {"inherit": None, "on": 1, "off": 0}[protection_mode]
     db.run("UPDATE repositories SET deletion_protection=?, deletion_max_files=?, "
-           "deletion_max_percent=?, deletion_approval=NULL, updated_at=? WHERE id=?",
+           "deletion_max_percent=?, deletion_approval=NULL, "
+           "sync_requested=CASE WHEN enabled=1 AND status NOT IN ('paused','guarded') "
+           "AND mode<>'protected' AND restore_backup_id IS NULL THEN 1 ELSE sync_requested END, "
+           "updated_at=? WHERE id=?",
            (enabled, count if max_files else None, percent if max_percent else None, utcnow(), repo_id))
     log_event(db, repo_id, "check", "已修改异常删除保护，未使用的单次确认已失效")
     worker.request_sync()
@@ -1037,7 +1096,9 @@ def settings_protection(request: Request, csrf: str = Form(""), enabled: str = F
     for key, value in (("deletion_protection", enabled), ("deletion_max_files", count),
                        ("deletion_max_percent", percent)):
         db.set_setting(key, value)
-    db.run("UPDATE repositories SET deletion_approval=NULL")
+    db.run("UPDATE repositories SET deletion_approval=NULL, "
+           "sync_requested=CASE WHEN enabled=1 AND status NOT IN ('paused','guarded') "
+           "AND mode<>'protected' AND restore_backup_id IS NULL THEN 1 ELSE sync_requested END")
     log_event(db, None, "check", "已修改系统异常删除保护，未使用的单次确认已失效")
     worker.request_sync()
     return RedirectResponse("/settings?notice=删除保护设置已保存#protection", status_code=302)

@@ -262,7 +262,9 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "update_ref" for c in self.client.calls))
         self.assertEqual(self.row()["status"], "needs_attention")
         self.assertIn("保护配置已变化", self.row()["last_error"])
-        # The next pass evaluates the new policy and blocks the empty tree too.
+        # Explicit recheck evaluates the new policy without waiting for the
+        # normal polling interval, and still blocks the empty tree.
+        self.db.run("UPDATE repositories SET sync_requested=1 WHERE id=?", (self.repo_id,))
         engine.run_cycle(self.db, self.client)
         self.assertFalse(any(c[0] == "update_ref" for c in self.client.calls))
         self.assertIn("上游目标文件树为空", self.row()["last_error"])
@@ -334,9 +336,9 @@ class EngineTests(unittest.TestCase):
         self.client.refs["up/demo"] = "c" * 40
         self.client.ref_error["me/demo"] = RefNotFastForward("non-FF")
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertEqual(self.row()["enabled"], 0)
-        self.assertEqual(self.row()["mode"], "protected")
+        self.assertEqual(self.row()["mode"], "safe")
         self.assertEqual(self.client.refs["me/demo"], "a" * 40)
         self.assertEqual(self.client.forced_refs, [])
         self.client.calls.clear()
@@ -350,9 +352,9 @@ class EngineTests(unittest.TestCase):
         self.client.refs["up/demo"] = "c" * 40
         self.client.ref_error["me/demo"] = RefNotFastForward("non-FF")
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertEqual(self.row()["enabled"], 0)
-        self.assertEqual(self.row()["mode"], "protected")
+        self.assertEqual(self.row()["mode"], "safe")
         self.assertEqual(self.client.refs["me/demo"], "a" * 40)
         self.assertEqual(self.client.forced_refs, [])
         self.client.calls.clear()
@@ -374,9 +376,9 @@ class EngineTests(unittest.TestCase):
         self.client.refs["up/demo"] = "c" * 40
         self.client.ref_error["me/demo"] = RefNotFastForward("non-FF")
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertEqual(self.row()["enabled"], 0)
-        self.assertEqual(self.row()["mode"], "protected")
+        self.assertEqual(self.row()["mode"], "safe")
         self.assertEqual(self.client.refs["me/demo"], "a" * 40)
         self.assertEqual(self.client.forced_refs, [])
         self.client.calls.clear()
@@ -421,9 +423,9 @@ class EngineTests(unittest.TestCase):
         self.client.refs["up/demo"] = "c" * 40
         self.client.ref_error["me/demo"] = RefNotFastForward("non-FF")
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertEqual(self.row()["enabled"], 0)
-        self.assertEqual(self.row()["mode"], "protected")
+        self.assertEqual(self.row()["mode"], "safe")
         self.assertEqual(self.client.refs["me/demo"], "a" * 40)
         self.assertEqual(self.client.forced_refs, [])
         self.client.calls.clear()
@@ -437,9 +439,9 @@ class EngineTests(unittest.TestCase):
         self.client.refs["up/demo"] = "c" * 40
         self.client.ref_error["me/demo"] = [RefObjectNotFound("missing"), RefNotFastForward("non-FF")]
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertEqual(self.row()["enabled"], 0)
-        self.assertEqual(self.row()["mode"], "protected")
+        self.assertEqual(self.row()["mode"], "safe")
         self.assertEqual(self.client.refs["me/demo"], "a" * 40)
         self.assertEqual(self.client.forced_refs, [])
         self.client.calls.clear()
@@ -492,7 +494,7 @@ class EngineTests(unittest.TestCase):
         self.client.compare_result = {"ahead_by": 1, "behind_by": 1}
         self.client.merge_error["me/demo"] = RefObjectNotFound("Object does not exist")
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertFalse(any(call[0] == "update_ref" for call in self.client.calls))
         self.assertNotIn(("get_ref", "up/demo"), self.client.calls)
         self.assertEqual(self.client.forced_refs, [])
@@ -561,7 +563,7 @@ class EngineTests(unittest.TestCase):
         self.client.compare_result = {"ahead_by": 5, "behind_by": 2,
                                       "files": [{"filename": "README.md"}]}
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertIn("2 个上游没有的提交", self.row()["last_error"])
 
 
@@ -572,7 +574,7 @@ class EngineTests(unittest.TestCase):
         self.client.ref_error["me/demo"] = Forbidden("Resource not accessible by integration")
         self.client.compare_result = None
         engine.run_cycle(self.db, self.client)
-        self.assertEqual(self.status(), "paused")
+        self.assertEqual(self.status(), "guarded")
         self.assertIn("无法确认提交包含关系", self.row()["last_error"])
 
 
@@ -734,6 +736,40 @@ class EngineTests(unittest.TestCase):
         self.assertIn("授权范围", self.row()["last_error"])
         self.assertIn("可能已删除", self.row()["last_error"])
 
+    def test_discovery_never_clears_guard_or_manual_pause(self):
+        from app.repo_actions import bulk_update
+        visible = {"full_name": "me/demo", "name": "demo", "fork": True,
+                   "archived": False, "default_branch": "main", "node_id": "N1",
+                   "owner": {"login": "me"}}
+        self.client.nodes["N1"] = node("N1", "me/demo", "up/demo", "a"*40, "b"*40)
+        for status, reason in (("guarded", "guard"), ("paused", "manual")):
+            with self.subTest(status=status):
+                self.db.run("UPDATE repositories SET mode='force',status=?,pause_reason=?,"
+                            "enabled=0,last_error='original failure' WHERE id=?",
+                            (status, reason, self.repo_id))
+                self.client.installation = []
+                engine.discover(self.db, self.client)
+                self.client.installation = [visible]
+                engine.discover(self.db, self.client)
+                self.assertEqual((self.row()['status'], self.row()['pause_reason'],
+                                  self.row()['enabled'], self.row()['last_error']),
+                                 (status, reason, 0, 'original failure'))
+                if status == 'guarded':
+                    bulk_update(self.db, [str(self.repo_id)], 'resume')
+                    self.assertEqual(self.row()['enabled'], 0)
+
+    def test_discovery_cannot_overwrite_a_concurrent_guard(self):
+        self.client.installation = []
+        original_run = self.db.run
+        def run(sql, params=()):
+            if sql.startswith("UPDATE repositories SET status='missing'"):
+                original_run("UPDATE repositories SET status='guarded',pause_reason='guard',"
+                             "enabled=0,last_error='new guard' WHERE id=?", (self.repo_id,))
+            return original_run(sql, params)
+        with mock.patch.object(self.db, 'run', side_effect=run):
+            engine.discover(self.db, self.client)
+        self.assertEqual((self.row()['status'], self.row()['last_error']), ('guarded', 'new guard'))
+
     def test_upstream_renamed_needs_attention(self):
         self.client.nodes["N1"] = node("N1", "me/demo", "other/demo", "a" * 40, "b" * 40)
         engine.run_cycle(self.db, self.client)
@@ -857,9 +893,9 @@ class PersonalCommitProtectionTests(unittest.TestCase):
                     self.client.compare_result = comparison
                     self.client.calls.clear()
                     engine.run_cycle(self.db, self.client)
-                    self.assertEqual(self.row()["mode"], "protected")
+                    self.assertEqual(self.row()["mode"], mode)
                     self.assertEqual(self.row()["enabled"], 0)
-                    self.assertEqual(self.row()["status"], "paused")
+                    self.assertEqual(self.row()["status"], "guarded")
                     self.assertIsNone(self.row()["self_update_interval"])
                     self.assertFalse(any(c[0] in ("update_ref", "merge_commit", "dispatch_workflow") for c in self.client.calls))
                     self.assertEqual(self.client.refs["me/demo"], "a"*40)
@@ -1129,12 +1165,13 @@ class WorkerTickTests(unittest.TestCase):
         self.db.set_setting("github_installation_id", "42")
         self.db.set_setting("auto_discover", "1")
 
-    def test_worker_waits_for_custom_interval_and_rereads_after_wake(self):
+    def test_worker_rereads_schedule_after_manual_wake_without_losing_inflight_requests(self):
+        self.db.set_setting("auto_discover", "0")
         self.db.set_setting("check_interval", "86400")
         worker = engine.Worker(self.tmp.name, "/nonexistent.pem")
         waits = []
-        def wait(timeout):
-            waits.append(timeout)
+        def wait(delay):
+            waits.append(delay)
             if len(waits) == 1:
                 self.db.set_setting("check_interval", "1800")
                 worker.request_sync()
@@ -1142,10 +1179,10 @@ class WorkerTickTests(unittest.TestCase):
                 worker.stop_flag.set()
         with mock.patch.object(engine, "DB", return_value=self.db), \
              mock.patch.object(worker, "_tick") as tick, \
-             mock.patch.object(worker.wake, "wait", side_effect=wait):
+             mock.patch.object(worker, "_wait", side_effect=wait):
             worker.run()
         self.assertEqual(waits, [86400, 1800])
-        self.assertEqual(tick.call_count, 2)
+        self.assertEqual([call.kwargs["manual"] for call in tick.call_args_list], [False, True])
 
     def test_auto_discover_runs_before_sync_and_obeys_hourly_schedule(self):
         from unittest import mock
@@ -1159,7 +1196,7 @@ class WorkerTickTests(unittest.TestCase):
         worker = engine.Worker(self.tmp.name, "/nonexistent.pem")
         with mock.patch.object(engine, "client_from_settings", return_value=object()), \
              mock.patch.object(engine, "discover", side_effect=record_discover), \
-             mock.patch.object(engine, "run_cycle", side_effect=lambda db, client: order.append("sync")):
+             mock.patch.object(engine, "run_cycle", side_effect=lambda db, client, **kw: order.append("sync")):
             worker._tick(self.db)
             self.assertEqual(order, ["discover", "sync"])
             worker._tick(self.db)

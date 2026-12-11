@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS repositories(
   upstream_full_name TEXT,
   branch TEXT NOT NULL DEFAULT 'main',
   mode TEXT NOT NULL DEFAULT 'safe',
+  purpose TEXT,
+  pause_reason TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'pending',
   upstream_sha TEXT,
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS events(
   kind TEXT NOT NULL,
   message TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_repo_id ON events(repo_id,id);
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY,
   created_at REAL NOT NULL,
@@ -148,6 +151,9 @@ class DB:
                 conn.execute(f"ALTER TABLE repositories ADD COLUMN {name} {kind}")
         if "check_interval" not in columns:
             conn.execute("ALTER TABLE repositories ADD COLUMN check_interval INTEGER")
+        for name in ("purpose", "pause_reason"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE repositories ADD COLUMN {name} TEXT")
         # Legacy mirror rows now only fast-forward. Legacy custom forks must
         # never start merging automatically after upgrading this installation.
         conn.execute("UPDATE repositories SET mode='safe' WHERE mode='mirror'")

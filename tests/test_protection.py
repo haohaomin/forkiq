@@ -214,8 +214,8 @@ class ProtectionTests(unittest.TestCase):
                 self.client.compare_result, self.client.compare_error = result, error
                 self.configure(mode="manual", enabled=1, status="pending", deletion_review=None, last_error=None)
                 engine.run_cycle(self.db, self.client)
-                self.assertEqual(self.row()["status"], "error" if error else "paused")
-                self.assertEqual(self.row()["mode"], "manual" if error else "protected")
+                self.assertEqual(self.row()["status"], "error" if error else "guarded")
+                self.assertEqual(self.row()["mode"], "manual")
                 self.assert_no_mutations()
                 self.assertIsNone(load_review(self.row()))
 
@@ -238,8 +238,8 @@ class ProtectionTests(unittest.TestCase):
                 self.configure(mode="manual", enabled=1, status="pending", deletion_review=None, last_error=None)
                 self.assertFalse(valid_comparison(comparison))
                 engine.run_cycle(self.db, self.client)
-                self.assertEqual(self.row()["status"], "paused")
-                self.assertEqual(self.row()["mode"], "protected")
+                self.assertEqual(self.row()["status"], "guarded")
+                self.assertEqual(self.row()["mode"], "manual")
                 self.assert_no_mutations()
                 self.assertIsNone(load_review(self.row()))
         self.assertTrue(valid_comparison({"ahead_by": 0, "behind_by": 0}))
@@ -270,6 +270,7 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(sum("一次性确认" in row["message"] for row in confirmations), 1)
         self.client.refs["me/demo"] = self.fork_sha
         self.client.calls.clear()
+        self.configure(sync_requested=1)
         engine.run_cycle(self.db, self.client)
         self.assert_blocked()
 
@@ -410,7 +411,7 @@ class ProtectionTests(unittest.TestCase):
         self.dangerous_target()
         engine.run_cycle(self.db, self.client)
         first_reads = len([call for call in self.client.calls if call[0] == "file_paths"])
-        self.configure(deletion_max_files=100, deletion_max_percent=100)
+        self.configure(deletion_max_files=100, deletion_max_percent=100, sync_requested=1)
         engine.run_cycle(self.db, self.client)
         self.assertEqual(self.row()["status"], "synced")
         self.assertEqual(self.client.refs["me/demo"], self.target_sha)

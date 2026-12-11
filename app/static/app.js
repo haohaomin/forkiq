@@ -137,7 +137,7 @@
     const labels = { pause: '暂停同步', resume: '恢复同步', sync: '安排同步', protect: '设为独立维护', remove: '移出管理' };
     const explanations = {
       pause: '停止后续上游同步，不影响仓库自身的 GitHub Actions。',
-      resume: '按仓库原模式恢复；强制同步仓库仍会覆盖独有提交。独立维护的仓库会跳过。',
+      resume: '按仓库原模式恢复；强制同步仓库仍会覆盖独有提交。独立维护和保护暂停的仓库会跳过。',
       sync: '按仓库原模式安排同步；强制同步仓库仍会覆盖独有提交。暂停的仓库需要先恢复。',
       protect: '停止上游同步并设为独立维护。之后的批量恢复不会解除这项保护。',
       remove: '只移出面板，不删除 GitHub 仓库和服务器备份。开启自动发现后可能重新加入。',
@@ -145,6 +145,7 @@
     function skipReason(input) {
       const d = input.dataset;
       const paused = d.repoEnabled !== '1' || d.repoStatus === 'paused';
+      if (['pause', 'resume', 'sync'].includes(action.value) && d.repoStatus === 'guarded') return '保护暂停，需先重新检测';
       if (['resume', 'sync'].includes(action.value) && d.repoMode === 'protected') return '独立维护，跳过';
       if (action.value === 'pause' && d.repoEnabled === '0' && d.repoStatus === 'paused' && d.repoQueued !== '1') return '已暂停，跳过';
       if (action.value === 'resume' && !paused) return '已启用，跳过';
@@ -210,7 +211,8 @@
       chosen.forEach(input => {
         const item = document.createElement('li');
         const name = document.createElement('span');
-        name.textContent = input.dataset.repoName + (input.dataset.repoMode === 'force' ? '（强制同步）' : '');
+        name.textContent = input.dataset.repoName + (input.dataset.repoPurpose ? ' · ' + input.dataset.repoPurpose : '') +
+          (input.dataset.repoMode === 'force' ? '（强制同步）' : '');
         const outcome = document.createElement('span');
         const reason = skipReason(input);
         outcome.textContent = reason || '将' + labels[action.value];
